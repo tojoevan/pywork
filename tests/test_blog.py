@@ -88,6 +88,11 @@ async def test_search_posts(setup_blog):
     published = await plugin.search_posts(status="published")
     assert len(published) >= 2
 
+    # Search by full-text query (regression: LEFT JOIN users makes bare `id` ambiguous)
+    queried = await plugin.search_posts(query="Python")
+    assert len(queried) >= 1
+    assert any("Python" in post["title"] for post in queried)
+
 
 @pytest.mark.asyncio
 async def test_update_post(setup_blog):
