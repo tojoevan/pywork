@@ -237,7 +237,8 @@ Requirements:
 
         if query:
             # Use FTS for full-text search
-            conditions.append("id IN (SELECT rowid FROM blog_posts_fts WHERE blog_posts_fts MATCH ?)")
+            # 必须限定 c.id：主查询 LEFT JOIN users，users 也有 id 列，裸 id 会触发 "ambiguous column name: id"
+            conditions.append("c.id IN (SELECT rowid FROM blog_posts_fts WHERE blog_posts_fts MATCH ?)")
             params.append(query)
 
         if tag:
