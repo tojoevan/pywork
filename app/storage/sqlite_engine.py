@@ -1,5 +1,7 @@
 """SQLite storage engine implementation"""
 import aiosqlite
+import asyncio
+import functools
 import json
 import hashlib
 import time
@@ -7,6 +9,61 @@ from typing import Any, Optional, List, Dict
 from contextlib import asynccontextmanager
 
 from .interface import Engine, LogEntry, RaftIndex
+
+
+class _ReentrantAsyncLock:
+    """按 asyncio Task 记录持有者的可重入异步锁。
+
+    SQLiteEngine 全局只用一个 aiosqlite 连接，而 transaction() 内部还会调用
+    put() / execute() 等同样需要串行化的方法，普通 asyncio.Lock 在这种重入下
+    会自我死锁。同一 Task 内重入直接放行（按深度计数），不同 Task 互斥。
+    """
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._owner: Optional[asyncio.Task] = None
+        self._depth = 0
+
+    async def acquire(self) -> bool:
+        me = asyncio.current_task()
+        if self._owner is me and self._depth > 0:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner = me
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._owner is not asyncio.current_task() or self._depth <= 0:
+            raise RuntimeError("ReentrantAsyncLock released by non-owner task")
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+def _serialized(fn):
+    """把引擎对单连接的一次完整访问串行化（允许同 Task 内重入）。
+
+    单连接上任意两个协程若在 await 间隙交错，会破坏事务边界：典型后果是
+    BEGIN 撞上未结束事务（cannot start a transaction within a transaction），
+    连接长期卡在事务中，进而让所有 WAL checkpoint 永久 busy、WAL 无界膨胀
+    （2026-12-24 事故）。锁必须覆盖方法的整段生命周期，而不只是单条 SQL。
+    """
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        async with self._lock:
+            return await fn(self, *args, **kwargs)
+    return wrapper
 
 
 class SQLiteEngine(Engine):
@@ -366,11 +423,14 @@ class SQLiteEngine(Engine):
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._db: Optional[aiosqlite.Connection] = None
+        # 单连接的所有访问必须串行化，且允许事务内重入（见 _ReentrantAsyncLock）
+        self._lock = _ReentrantAsyncLock()
         self._mode = "sqlite"
         self._term = 0
         self._index = 0
         self._in_transaction = False
     
+    @_serialized
     async def start(self) -> None:
         """Start the engine"""
         self._db = await aiosqlite.connect(self.db_path)
@@ -401,6 +461,7 @@ class SQLiteEngine(Engine):
         # Load current index
         await self._load_index()
     
+    @_serialized
     async def _run_migrations(self) -> None:
         """Run schema migrations for existing databases.
         
@@ -446,6 +507,7 @@ class SQLiteEngine(Engine):
         # Migration 005: create comments + notifications tables
         await self._migrate_comments()
     
+    @_serialized
     async def _migrate_contents_split(self) -> None:
         """Migration 002: split contents table into blog_posts, microblog_posts, notes, guestbook_entries.
         
@@ -526,6 +588,7 @@ class SQLiteEngine(Engine):
             print(f"⚠ Migration 002 failed: {e}")
             await self._db.rollback()
 
+    @_serialized
     async def _migrate_fts5(self) -> None:
         """Migration 004: create FTS5 index for blog_posts and populate from existing data.
         
@@ -608,6 +671,7 @@ class SQLiteEngine(Engine):
             print(f"⚠ Migration 004 failed: {e}")
             await self._db.rollback()
 
+    @_serialized
     async def _migrate_comments(self) -> None:
         """Migration 005: create comments and notifications tables.
 
@@ -648,6 +712,7 @@ class SQLiteEngine(Engine):
             print(f"⚠ Migration 005 failed: {e}")
             await self._db.rollback()
 
+    @_serialized
     async def _load_index(self) -> None:
         """Load current Raft index from meta"""
         # Load term
@@ -675,6 +740,7 @@ class SQLiteEngine(Engine):
                 if row:
                     self._index = int(row[0])
     
+    @_serialized
     async def stop(self) -> None:
         """Stop the engine"""
         if self._db:
@@ -686,6 +752,7 @@ class SQLiteEngine(Engine):
         if table not in self.ALLOWED_TABLES:
             raise ValueError(f"Table not allowed: {table}")
     
+    @_serialized
     async def get(self, table: str, record_id: int) -> Optional[Dict[str, Any]]:
         """Read single record"""
         self._validate_table(table)
@@ -695,6 +762,7 @@ class SQLiteEngine(Engine):
             row = await cursor.fetchone()
             return dict(row) if row else None
     
+    @_serialized
     async def put(self, table: str, record_id: int, data: Dict[str, Any]) -> int:
         """Write record with log tracking"""
         self._validate_table(table)
@@ -749,6 +817,7 @@ class SQLiteEngine(Engine):
             await self._db.commit()
         return record_id
     
+    @_serialized
     async def delete(self, table: str, record_id: int) -> None:
         """Delete record"""
         self._validate_table(table)
@@ -767,6 +836,7 @@ class SQLiteEngine(Engine):
         if not self._in_transaction:
             await self._db.commit()
     
+    @_serialized
     async def query(self, table: str, **filters) -> List[Dict[str, Any]]:
         """Query records"""
         self._validate_table(table)
@@ -782,18 +852,21 @@ class SQLiteEngine(Engine):
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
     
+    @_serialized
     async def execute(self, sql: str, params: tuple = ()) -> None:
         """Execute raw SQL"""
         await self._db.execute(sql, params)
         if not self._in_transaction:
             await self._db.commit()
     
+    @_serialized
     async def fetchone(self, sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
         """Fetch one row"""
         async with self._db.execute(sql, params) as cursor:
             row = await cursor.fetchone()
             return dict(row) if row else None
     
+    @_serialized
     async def fetchall(self, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
         """Fetch all rows"""
         async with self._db.execute(sql, params) as cursor:
@@ -802,18 +875,27 @@ class SQLiteEngine(Engine):
     
     @asynccontextmanager
     async def transaction(self):
-        """Transaction context"""
-        self._in_transaction = True
-        await self._db.execute("BEGIN")
-        try:
-            yield
-            await self._db.commit()
-        except Exception:
-            await self._db.rollback()
-            raise
-        finally:
-            self._in_transaction = False
+        """Transaction context（整段事务独占单连接）"""
+        async with self._lock:
+            if self._in_transaction:
+                raise RuntimeError("nested transaction() is not supported")
+            self._in_transaction = True
+            try:
+                # BEGIN 也必须在 try 内：失败时同样要复位标志并回滚，
+                # 否则连接永久停留在事务中，会让所有 WAL checkpoint 永久 busy。
+                await self._db.execute("BEGIN")
+                yield
+                await self._db.commit()
+            except Exception:
+                try:
+                    await self._db.rollback()
+                except Exception:
+                    pass  # 连接已损坏时也不能妨碍标志复位与锁释放
+                raise
+            finally:
+                self._in_transaction = False
     
+    @_serialized
     async def export(self, since: RaftIndex) -> List[LogEntry]:
         """Export incremental logs for migration"""
         rows = await self.fetchall(
@@ -836,6 +918,7 @@ class SQLiteEngine(Engine):
             for row in rows
         ]
     
+    @_serialized
     async def import_entries(self, entries: List[LogEntry]) -> None:
         """Import logs during migration"""
         async with self.transaction():
@@ -851,6 +934,7 @@ class SQLiteEngine(Engine):
         """Current log position"""
         return RaftIndex(term=self._term, index=self._index)
     
+    @_serialized
     async def compact_log(self, keep_last: int = 1000) -> int:
         """Compact raft log by removing old entries.
         
